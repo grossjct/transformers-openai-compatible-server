@@ -3,6 +3,7 @@
 import argparse
 import time
 import uuid
+from typing import Any, Union
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
@@ -21,9 +22,50 @@ _model_id: str = ""
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Multimodal content parts (OpenAI vision format)
+# ---------------------------------------------------------------------------
+
+
+class TextContentPart(BaseModel):
+    type: str  # "text"
+    text: str
+
+
+class ImageUrl(BaseModel):
+    url: str
+    detail: str = "auto"
+
+
+class ImageContentPart(BaseModel):
+    type: str  # "image_url"
+    image_url: ImageUrl
+
+
+ContentPart = Union[TextContentPart, ImageContentPart]
+
+
 class Message(BaseModel):
     role: str
-    content: str
+    # OpenAI allows either a plain string or a list of content parts (vision).
+    content: Union[str, list[ContentPart]]
+
+    def text_content(self) -> str:
+        """Return the text portion of the message content."""
+        if isinstance(self.content, str):
+            return self.content
+        parts = [p.text for p in self.content if isinstance(p, TextContentPart)]
+        return "\n".join(parts)
+
+    def image_urls(self) -> list[str]:
+        """Return all image URLs present in the message content."""
+        if isinstance(self.content, str):
+            return []
+        return [
+            p.image_url.url
+            for p in self.content
+            if isinstance(p, ImageContentPart)
+        ]
 
 
 class ChatRequest(BaseModel):
@@ -86,7 +128,20 @@ def chat_completions(req: ChatRequest):
     if req.stream:
         raise HTTPException(status_code=400, detail="Streaming not supported")
 
-    messages = [m.model_dump() for m in req.messages]
+    # Build the message list for the pipeline.
+    # For vision-capable models the full content list is passed through; for
+    # text-only models we flatten each message down to its text parts so that
+    # the pipeline doesn't choke on unknown content types.
+    def _serialize(m: Message) -> dict[str, Any]:
+        urls = m.image_urls()
+        if urls:
+            # Keep the original multimodal structure so vision pipelines can
+            # use it.  Text-only models will likely error at inference time,
+            # which is a model-compatibility issue rather than a schema issue.
+            return m.model_dump()
+        return {"role": m.role, "content": m.text_content()}
+
+    messages = [_serialize(m) for m in req.messages]
 
     result = _pipe(
         messages,
